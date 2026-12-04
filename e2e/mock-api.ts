@@ -32,6 +32,8 @@ const rules: Rule[] = [
   { method: "GET", path: /^\/api\/conversations\/\d+$/, reply: () => ok(data.conversation) },
   { method: "GET", path: /^\/api\/consultations\/latest$/, reply: () => ok(data.consultation) },
   { method: "GET", path: /^\/api\/consultations\/\d+$/, reply: () => ok(data.consultation) },
+  { method: "GET", path: /^\/api\/face-scans\/latest$/, reply: () => ({ status: 404 }) },
+  { method: "POST", path: /^\/api\/face-scans\/consent$/, reply: () => ok() },
   { method: "GET", path: /^\/api\/care-info$/, reply: () => ok(data.careInfo) },
 ];
 

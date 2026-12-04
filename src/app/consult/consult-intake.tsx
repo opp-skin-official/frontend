@@ -1,12 +1,23 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
+import { AlertTriangle } from "lucide-react";
+import dynamic from "next/dynamic";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { ChatBubble } from "@/components/app/chat-bubble";
+import { Chip } from "@/components/app/chip";
 import { DotList } from "@/components/app/dot-list";
 import { Icon } from "@/components/app/icon";
 import { RequireLogin } from "@/components/app/require-login";
+import {
+  IngredientProfileDetailCard,
+  ModelANoticesFooter,
+  RevisitSummaryCard,
+  Skin3dRegionsCard,
+} from "@/components/consult/model-a-report-sections";
+import { PhotoCaptureStep } from "@/components/consult/photo-capture-step";
 import { Button } from "@/components/ui/button";
 import {
   ACTIVITY_OPTIONS,
@@ -14,8 +25,8 @@ import {
   CHANGE_OPTIONS,
   type ConsultRequest,
   type ConsultView,
-  type FollowUpRequest,
   DURATION_OPTIONS,
+  type FollowUpRequest,
   KIND_OPTIONS,
   ONSET_OPTIONS,
   PRODUCT_OPTIONS,
@@ -28,8 +39,28 @@ import {
   useFollowUp,
   useLatestConsultation,
 } from "@/lib/consult";
+import {
+  buildOrderedPhotos,
+  type PhotoSlotKey,
+  type ResizedPhoto,
+} from "@/lib/image-resize";
+import {
+  type CaptureQuality,
+  grantFaceScanConsent,
+  type ModelAAnalysisResult,
+  STAGE_STATUS_KO,
+  streamFaceScanAnalysis,
+} from "@/lib/model-a";
 import { cn } from "@/lib/utils";
 import { FaceMark, regionsOf } from "./face-mark";
+
+const Bust3dViewer = dynamic(
+  () => import("@/components/consult/bust-3d-viewer").then((m) => m.Bust3dViewer),
+  { ssr: false },
+);
+
+const DEFAULT_NOTICE =
+  "이 안내는 피부 상태 관찰과 일상 관리 참고용이며, 의학적 판단이나 개선 보장이 아니에요.";
 
 type Option = { value: string | number | boolean; label: string };
 
@@ -94,7 +125,7 @@ function answerLabel(step: Step, value: unknown) {
   return step.options.find((o) => o.value === value)?.label ?? "";
 }
 
-/** C-01 문진(선택지) → C-02 상담 내용 확인 → 분석 → R-01 리포트 */
+/** C-01 문진(선택지) → 사진 촬영(Model A v5.3.0) → C-02 상담 내용 확인 → SSE 분석 → R-01 리포트 */
 export function ConsultIntake() {
   return (
     <RequireLogin message="AI 피부 상담을 하려면 로그인이 필요해요.">
@@ -179,21 +210,52 @@ function Intake() {
   );
 }
 
+type StreamUiState = {
+  active: boolean;
+  finished: boolean;
+  statusKo: string;
+  stepIndex: number;
+  totalSteps: number;
+  captureQuality: CaptureQuality | null;
+  progressiveResult: ModelAAnalysisResult | null;
+  error: string | null;
+};
+
+const INITIAL_STREAM_STATE: StreamUiState = {
+  active: false,
+  finished: false,
+  statusKo: STAGE_STATUS_KO.vision_qc,
+  stepIndex: 1,
+  totalSteps: 6,
+  captureQuality: null,
+  progressiveResult: null,
+  error: null,
+};
+
 function Questionnaire({ flow, previous, lead }: { flow: Flow; previous?: ConsultView; lead?: React.ReactNode }) {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const steps = flow === "followup" ? FOLLOW_UP_STEPS : STEPS;
   // 후속 상담은 이전 답(고민·증상)을 그대로 두고, 다시 묻는 질문에는 지난 답을 표시해 둔다.
   const [answers, setAnswers] = useState<Answers>(flow === "followup" && previous?.answers ? { ...previous.answers } : {});
   const [stepIndex, setStepIndex] = useState(0);
   /** C-02에서 고치려고 돌아온 질문 (답하면 다시 C-02로) */
   const [editing, setEditing] = useState<keyof ConsultRequest | null>(null);
-  const [view, setView] = useState<"chat" | "summary">("chat");
+  const [view, setView] = useState<"chat" | "photos" | "summary">("chat");
   /** 얼굴표시 화면에서 고른 부위 이름(좌측 이마·목 등). 비어 있으면 기존 6개 부위 칩으로 고른 것 */
   const [faceAreas, setFaceAreas] = useState<string[]>([]);
   /** "글로 설명할게요"를 눌러 부위를 대화로 고르기로 했는지 */
   const [regionsByChat, setRegionsByChat] = useState(false);
-  /** 분석이 끝난 상담 (솔루션 보러가기 시트) */
+  /** Model A v5.3.0 사진 슬롯 (정면 / 좌 30° / 우 30°) */
+  const [photos, setPhotos] = useState<Partial<Record<PhotoSlotKey, ResizedPhoto>>>({});
+  /** 재촬영 권고 피드백 */
+  const [retakeFeedback, setRetakeFeedback] = useState<CaptureQuality | null>(null);
+  /** 분석이 끝난 상담 (단건 응답 시 솔루션 보러가기 시트) */
   const [ready, setReady] = useState<ConsultView | null>(null);
+  /** SSE 스트리밍 상태 */
+  const [streamState, setStreamState] = useState<StreamUiState>(INITIAL_STREAM_STATE);
+  const abortRef = useRef<AbortController | null>(null);
+
   const create = useCreateConsultation();
   const followUp = useFollowUp(previous?.id ?? 0);
   const mutation = flow === "followup" ? followUp : create;
@@ -206,8 +268,20 @@ function Questionnaire({ flow, previous, lead }: { flow: Flow; previous?: Consul
     bottomRef.current?.scrollIntoView({ block: "end" });
   }, [stepIndex, editing, view]);
 
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  function syncConsultCache(consult?: ConsultView) {
+    if (!consult?.id) return;
+    queryClient.setQueryData(["consultation", consult.id], consult);
+    void queryClient.invalidateQueries({ queryKey: ["consultation", "latest"] });
+    void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+  }
+
   function submit(all: Answers) {
-    // 리포트가 나오면 "솔루션 보러가기" 시트를 먼저 보여 주고, 위험 신호(의료진 안내)는 바로 결과로 간다.
     const done = {
       onSuccess: (data: ConsultView) =>
         data.report ? setReady(data) : router.replace(`/consult/${data.id}`),
@@ -223,7 +297,8 @@ function Questionnaire({ flow, previous, lead }: { flow: Flow; previous?: Consul
       );
       return;
     }
-    const body = {
+
+    const baseBody = {
       kind: all.kind,
       regions: all.regions,
       onset: all.onset,
@@ -236,7 +311,127 @@ function Questionnaire({ flow, previous, lead }: { flow: Flow; previous?: Consul
       products: (all.products as unknown[] | undefined) ?? [],
       targetDays: (all.targetDays as number | undefined) ?? 0,
     } as ConsultRequest;
-    create.mutate(body, done);
+
+    const orderedPhotos = buildOrderedPhotos(photos);
+
+    // 위험 신호가 있거나 사진을 첨부하지 않은 경우 기존 단건 문진 API(POST /api/consultations)만 호출
+    if (baseBody.redFlag || orderedPhotos.length === 0) {
+      create.mutate(baseBody, done);
+      return;
+    }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setStreamState({
+      active: true,
+      finished: false,
+      statusKo: "문진 상담 내용을 먼저 정리하고 있어요...",
+      stepIndex: 1,
+      totalSteps: 6,
+      captureQuality: null,
+      progressiveResult: null,
+      error: null,
+    });
+
+    void (async () => {
+      try {
+        // 1) 스캔 동의 1회 보장 (POST /api/face-scans/consent -> 204)
+        await grantFaceScanConsent();
+
+        // 2) 문진 상담 생성하여 연결할 consultationId 확보 (POST /api/consultations)
+        const createdConsult = await create.mutateAsync(baseBody);
+        if (controller.signal.aborted) return;
+
+        setStreamState((prev) => ({
+          ...prev,
+          statusKo: STAGE_STATUS_KO.vision_qc,
+          progressiveResult: {
+            consultationId: createdConsult.id,
+            consult: createdConsult,
+          },
+        }));
+
+        // 3) 얼굴 스캔 SSE 스트리밍 실행 (POST /api/face-scans: photos + consultationId)
+        await streamFaceScanAnalysis(
+          {
+            photos: orderedPhotos,
+            consultationId: createdConsult.id,
+            photoMode: orderedPhotos.length >= 3 ? "3-view" : "1-view",
+          },
+          {
+            onStage: ({ statusKo, stepIndex: idx, totalSteps }) => {
+              setStreamState((prev) => ({
+                ...prev,
+                statusKo,
+                stepIndex: idx,
+                totalSteps,
+              }));
+            },
+            onVisionReady: (cq) => {
+              setStreamState((prev) => ({ ...prev, captureQuality: cq }));
+            },
+            onReportReady: (partial) => {
+              setStreamState((prev) => ({
+                ...prev,
+                progressiveResult: {
+                  ...prev.progressiveResult,
+                  ...partial,
+                  consultationId: createdConsult.id,
+                  consult: createdConsult,
+                },
+              }));
+            },
+            onGlbReady: (_scenario, _entry, bust3d) => {
+              setStreamState((prev) => ({
+                ...prev,
+                progressiveResult: {
+                  ...prev.progressiveResult,
+                  bust3d,
+                },
+              }));
+            },
+            onFinal: (finalResult) => {
+              syncConsultCache(createdConsult);
+              setStreamState((prev) => ({
+                ...prev,
+                active: false,
+                finished: true,
+                progressiveResult: {
+                  ...prev.progressiveResult,
+                  ...finalResult,
+                  consultationId: createdConsult.id,
+                  consult: createdConsult,
+                },
+              }));
+            },
+            onError: (msg) => {
+              setStreamState((prev) => ({
+                ...prev,
+                active: false,
+                error: msg,
+              }));
+            },
+          },
+          controller.signal,
+        );
+      } catch (e) {
+        if (controller.signal.aborted) return;
+        setStreamState((prev) => ({
+          ...prev,
+          active: false,
+          error: (e as Error).message || "분석을 시작하지 못했어요. 잠시 후 다시 시도해 주세요.",
+        }));
+      }
+    })();
+  }
+
+  function handleRetakePhotos(feedback?: CaptureQuality | null) {
+    abortRef.current?.abort();
+    setRetakeFeedback(feedback ?? streamState.captureQuality);
+    setStreamState(INITIAL_STREAM_STATE);
+    setView("photos");
   }
 
   function answer(value: unknown) {
@@ -252,6 +447,8 @@ function Questionnaire({ flow, previous, lead }: { flow: Flow; previous?: Consul
       setView("summary");
     } else if (stepIndex + 1 < steps.length) {
       setStepIndex(stepIndex + 1);
+    } else if (flow === "new") {
+      setView("photos");
     } else {
       setView("summary");
     }
@@ -269,14 +466,25 @@ function Questionnaire({ flow, previous, lead }: { flow: Flow; previous?: Consul
 
   if (ready) return <SolutionReady consult={ready} onOpen={() => router.replace(`/consult/${ready.id}`)} />;
 
-  if (mutation.isPending) return <Analyzing referral={answers.redFlag === true} followUp={flow === "followup"} />;
+  if (mutation.isPending && !streamState.active) {
+    return <Analyzing referral={answers.redFlag === true} followUp={flow === "followup"} />;
+  }
 
-  if (mutation.isError) {
+  if (mutation.isError || streamState.error) {
+    const errorMessage = streamState.error ?? mutation.error?.message ?? "분석 중 오류가 발생했어요.";
     return (
       <main className="flex flex-1 flex-col items-start gap-3 px-4 py-8">
-        <p role="alert" className="type-body text-destructive">{mutation.error.message}</p>
+        <p role="alert" className="type-body text-destructive">{errorMessage}</p>
         <div className="flex gap-2">
-          <Button variant="secondary" size="cta" onClick={() => { mutation.reset(); setView("summary"); }}>
+          <Button
+            variant="secondary"
+            size="cta"
+            onClick={() => {
+              mutation.reset();
+              setStreamState(INITIAL_STREAM_STATE);
+              setView("summary");
+            }}
+          >
             내용 다시 보기
           </Button>
           <Button size="cta" onClick={() => submit(answers)}>다시 분석하기</Button>
@@ -285,13 +493,53 @@ function Questionnaire({ flow, previous, lead }: { flow: Flow; previous?: Consul
     );
   }
 
+  if (streamState.active || streamState.finished) {
+    return (
+      <StreamingAnalysisView
+        state={streamState}
+        onRetake={() => handleRetakePhotos(streamState.captureQuality)}
+        onOpenConsult={(id) => router.replace(`/consult/${id}`)}
+      />
+    );
+  }
+
+  if (view === "photos") {
+    return (
+      <main className="flex flex-1 flex-col gap-5 px-4 pt-6 pb-8">
+        <ChatBubble from="assistant">
+          {"마지막으로 피부 사진을 올려 주시면\n개인화 3D 두상과 부위별 광학 분석을 함께 준비해요."}
+        </ChatBubble>
+        <PhotoCaptureStep
+          photos={photos}
+          onChange={(next) => {
+            setRetakeFeedback(null);
+            setPhotos(next);
+          }}
+          qualityFeedback={retakeFeedback}
+          onConfirm={() => {
+            setRetakeFeedback(null);
+            setView("summary");
+          }}
+          onSkip={() => {
+            setPhotos({});
+            setRetakeFeedback(null);
+            setView("summary");
+          }}
+        />
+      </main>
+    );
+  }
+
   if (view === "summary") {
+    const orderedPhotos = buildOrderedPhotos(photos);
     return (
       <Summary
         answers={answers}
+        photoCount={orderedPhotos.length}
         regionNames={faceAreas.length > 0 ? faceAreas : undefined}
         editable={flow === "followup" ? FOLLOW_UP_KEYS : undefined}
         onEdit={edit}
+        onEditPhotos={flow === "new" ? () => setView("photos") : undefined}
         // 처음 질문부터 다시 묻되, 고른 답은 표시해 둔다.
         onRestart={() => {
           setEditing(null);
@@ -340,6 +588,195 @@ function Questionnaire({ flow, previous, lead }: { flow: Flow; previous?: Consul
         <Choices key={current.key} step={current} initial={answers[current.key]} onAnswer={answer} />
       </div>
       <div ref={bottomRef} />
+    </main>
+  );
+}
+
+/**
+ * 명세서 3장 SSE 스트리밍 수신 및 화면 단계별 점진적 갱신 뷰:
+ * - stage: 실시간 status_ko + 진행률 바
+ * - vision_ready: capture_quality.retake_recommended === true 시 선안내 및 재촬영 버튼
+ * - report_ready: 3D GLB 완성 대기 없이 리포트·부위별 상태·성분 프로필·재방문 요약 즉시 렌더링
+ * - glb_ready: 시나리오별 GLB 수신 즉시 탭 활성화 및 3D 뷰어 로드
+ * - final: 로딩 종료 및 상세 리포트 이동 버튼 확정
+ */
+function StreamingAnalysisView({
+  state,
+  onRetake,
+  onOpenConsult,
+}: {
+  state: StreamUiState;
+  onRetake: () => void;
+  onOpenConsult: (id: number) => void;
+}) {
+  const result = state.progressiveResult;
+  const csr = result?.causeSolutionReport;
+  const ip = result?.ingredientProfile;
+  const hasReportContent = Boolean(
+    csr || ip || result?.skin3dPayload || result?.revisitSummary || result?.bust3d,
+  );
+  const progressPercent = Math.min(
+    100,
+    Math.max(12, Math.round((state.stepIndex / Math.max(1, state.totalSteps)) * 100)),
+  );
+  const consultationId = result?.consultationId ?? result?.consult?.id;
+
+  return (
+    <main className="flex flex-1 flex-col gap-4 px-4 pt-6 pb-10" aria-live="polite">
+      {/* 아직 report_ready 도착 전: Figma "(사진분석)" 프레임(node-id=171-1730)과 동일한 로딩 화면 */}
+      {!hasReportContent && state.active ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 py-16 text-center">
+          <Image
+            src="/images/consult-character.png"
+            alt=""
+            width={122}
+            height={130}
+            className="animate-pulse"
+          />
+          <h2 className="mt-2 type-section">피부 상태를 분석하고 있어요</h2>
+          <p className="type-body text-muted-foreground">{state.statusKo}</p>
+          <div className="mt-5 h-1.5 w-[240px] overflow-hidden rounded-full bg-[#E8EAE8]">
+            <div
+              className="h-full rounded-full bg-brand transition-all duration-300"
+              style={{ width: `${progressPercent}%` }}
+            />
+          </div>
+        </div>
+      ) : (
+        /* report_ready 이후 3D 생성 진행 중일 때의 상단 슬림 상태 바 */
+        state.active && (
+          <section className="flex flex-col gap-2 rounded-[18px] bg-[#F4F5F4] px-4 py-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="type-caption font-semibold text-foreground">{state.statusKo}</p>
+              <span className="shrink-0 type-caption text-muted-foreground">
+                {state.stepIndex}/{state.totalSteps}
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface">
+              <div
+                className="h-full rounded-full bg-brand transition-all duration-300"
+                style={{ width: `${progressPercent}%` }}
+              />
+            </div>
+          </section>
+        )
+      )}
+
+      {/* 2.2 촬영 품질 게이트: retake_recommended === true 선안내 및 재촬영 버튼 */}
+      {state.captureQuality?.retakeRecommended && (
+        <section
+          role="alert"
+          className="flex flex-col gap-2.5 rounded-[20px] bg-[#FFF5F5] px-5 py-4"
+        >
+          <p className="flex items-center gap-1.5 type-body-strong text-caution">
+            <AlertTriangle className="size-4 shrink-0" />
+            사진 품질 확인이 필요해요
+          </p>
+          {state.captureQuality.issues.length > 0 && (
+            <ul className="list-disc pl-4 type-caption text-foreground">
+              {state.captureQuality.issues.map((issue, idx) => (
+                <li key={idx}>{issue}</li>
+              ))}
+            </ul>
+          )}
+          <button
+            type="button"
+            onClick={onRetake}
+            className="mt-1 flex h-[46px] w-full items-center justify-center rounded-full bg-surface type-body font-semibold text-foreground shadow-xs pressable"
+          >
+            다시 촬영하기
+          </button>
+        </section>
+      )}
+
+      {/* 5. glb_ready & 3D 뷰어 (unavailable이 아니면 스트리밍 중에도 슬롯 선노출) */}
+      {(result?.bust3d || (hasReportContent && state.active)) &&
+        result?.bust3d?.status !== "unavailable" && (
+          <Bust3dViewer bust3d={result?.bust3d} isStreaming={state.active} />
+        )}
+
+      {/* 6.4 refer_to_clinician === true 시 눈에 띄는 위치 표기 */}
+      {csr?.referToClinician && (
+        <section role="alert" className="rounded-panel bg-brand px-5 py-4 type-body-strong">
+          {csr.referralNotice ??
+            "일부 항목은 전문가 확인이 권장돼요. 가까운 의무대나 의료기관에 상담해 주세요."}
+        </section>
+      )}
+
+      {/* 4. report_ready 즉시 렌더링 섹션들 */}
+      <RevisitSummaryCard revisit={result?.revisitSummary} />
+
+      {csr && (
+        <section
+          aria-label="원인 및 솔루션 리포트"
+          className="flex flex-col gap-3 rounded-panel border border-border bg-secondary px-5 py-5"
+        >
+          <h2 className="type-body-strong">원인 · 솔루션 리포트</h2>
+          {csr.summary && <p className="type-body text-foreground">{csr.summary}</p>}
+          {csr.pairs.map((pair, idx) => (
+            <div
+              key={idx}
+              className="flex flex-col gap-1.5 rounded-[14px] border border-border bg-surface px-4 py-3.5"
+            >
+              {pair.cause && (
+                <p className="type-caption text-muted-foreground">원인: {pair.cause}</p>
+              )}
+              {pair.solution && <p className="type-body">{pair.solution}</p>}
+            </div>
+          ))}
+        </section>
+      )}
+
+      <Skin3dRegionsCard skin3d={result?.skin3dPayload} />
+
+      {ip && (ip.recommended.length > 0 || ip.caution.length > 0) && (
+        <section
+          aria-label="추천 및 주의 성분"
+          className="flex flex-col gap-3 rounded-panel border border-border bg-secondary px-5 py-4"
+        >
+          {ip.recommended.length > 0 && (
+            <div className="flex flex-col gap-1.5">
+              <h3 className="type-body-strong">추천 성분</h3>
+              <div className="flex flex-wrap gap-1.5">
+                {ip.recommended.map((g, idx) => (
+                  <Chip key={g.key ?? g.labelKo ?? idx} variant="brand">
+                    {g.labelKo ?? g.key}
+                  </Chip>
+                ))}
+              </div>
+            </div>
+          )}
+          {ip.caution.length > 0 && (
+            <div className="flex flex-col gap-1.5">
+              <h3 className="type-body-strong text-caution">주의 성분</h3>
+              <div className="flex flex-wrap gap-1.5">
+                {ip.caution.map((g, idx) => (
+                  <Chip key={g.key ?? g.labelKo ?? idx} variant="outline">
+                    {g.labelKo ?? g.key}
+                  </Chip>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      <IngredientProfileDetailCard profile={ip} />
+
+      {/* 1.4 하단 필수 안내 문구 */}
+      {hasReportContent && (
+        <ModelANoticesFooter
+          reportNotice={csr?.notice}
+          simulationNotice={result?.skin3dPayload?.simulationNotice}
+          defaultNotice={DEFAULT_NOTICE}
+        />
+      )}
+
+      {state.finished && consultationId != null && (
+        <Button size="cta" className="mt-2 w-full" onClick={() => onOpenConsult(consultationId)}>
+          맞춤 루틴 · 추천 제품까지 전체 보기
+        </Button>
+      )}
     </main>
   );
 }
@@ -396,18 +833,22 @@ function Choices({ step, initial, onAnswer }: { step: Step; initial: unknown; on
 /** Figma "2-2-3 상담 내용 확인 및 수정"(420:1933) */
 function Summary({
   answers,
+  photoCount,
   regionNames,
   editable,
   onEdit,
+  onEditPhotos,
   onRestart,
   onConfirm,
 }: {
   answers: Answers;
+  photoCount: number;
   /** 얼굴표시에서 고른 부위 이름 (있으면 6개 부위 대신 보여 준다) */
   regionNames?: string[];
   /** 고칠 수 있는 항목 (없으면 전부). 후속 상담은 관리 시간·제품·목표만 */
   editable?: (keyof ConsultRequest)[];
   onEdit: (key: keyof ConsultRequest) => void;
+  onEditPhotos?: () => void;
   onRestart: () => void;
   onConfirm: () => void;
 }) {
@@ -469,6 +910,28 @@ function Summary({
                 )}
               </div>
             ))}
+            {onEditPhotos && (
+              <div className="flex items-end justify-between gap-3">
+                <div className="flex flex-col gap-1">
+                  <dt className="type-label text-muted-foreground">피부 사진 (3D 분석)</dt>
+                  <dd className="type-body-strong">
+                    {photoCount === 3
+                      ? "정밀 3장 (정면·좌·우)"
+                      : photoCount === 1
+                        ? "정면 1장"
+                        : "미첨부 (문진만 분석)"}
+                  </dd>
+                </div>
+                <button
+                  type="button"
+                  aria-label="피부 사진 고치기"
+                  onClick={onEditPhotos}
+                  className="flex size-8 shrink-0 items-center justify-center"
+                >
+                  <Icon name="edit" />
+                </button>
+              </div>
+            )}
           </dl>
         </section>
       </div>
@@ -486,7 +949,6 @@ function Summary({
 
 /**
  * Figma "솔루션 보러가기": 아래 시트(손잡이) · 얼굴 + 확인 표시 · "지금 할 수 있는 관리법을 준비했어요" · 요약 칩 · 버튼.
- * 칩 문구는 디자인 화면에서 읽을 수 없어 이번 상담 결과(관리 방법 수, 루틴 기간)로 채운다.
  */
 function SolutionReady({ consult, onOpen }: { consult: ConsultView; onOpen: () => void }) {
   const report = consult.report;

@@ -36,6 +36,9 @@ export function ProfileView() {
             </p>
           </section>
           <SkinTypeCard />
+          <CardLink href="/profile/face" title="내 3D 얼굴">
+            <span className="type-caption text-muted-foreground">촬영 및 이전 기록 비교</span>
+          </CardLink>
           <CareInfoCard />
           <CardLink href="/profile/products" title="MY PRODUCTS">
             <span className="type-caption text-muted-foreground">구매한 제품과 관심 제품을 모아 봐요.</span>

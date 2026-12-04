@@ -48,3 +48,6 @@ next-env.d.ts
 .open-next
 .wrangler
 .dev.vars
+
+# local 3D test samples
+/public/samples/

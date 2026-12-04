@@ -1,13 +1,21 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import Image from "next/image";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { Chip } from "@/components/app/chip";
+import { DotList } from "@/components/app/dot-list";
 import { ReportAiContent } from "@/components/app/report-ai-content";
 import { RequireLogin } from "@/components/app/require-login";
+import {
+  IngredientProfileDetailCard,
+  ModelANoticesFooter,
+  RevisitSummaryCard,
+  Skin3dRegionsCard,
+} from "@/components/consult/model-a-report-sections";
 import { Button } from "@/components/ui/button";
-import { DotList } from "@/components/app/dot-list";
+import { reportConsultation } from "@/lib/ai-report";
 import {
   ACTIVITY_OPTIONS,
   CHANGE_OPTIONS,
@@ -16,23 +24,34 @@ import {
   KIND_OPTIONS,
   ONSET_OPTIONS,
   REGION_OPTIONS,
-  SEVERITY_OPTIONS,
   type ReportView,
   type RoutineView,
+  SEVERITY_OPTIONS,
   labelOf,
   labelsOf,
   useApplyRoutine,
   useConsultation,
   useRegenerateRoutine,
 } from "@/lib/consult";
-import { reportConsultation } from "@/lib/ai-report";
+import {
+  getModelAResultForConsult,
+  type ModelAAnalysisResult,
+  normalizeModelAPayload,
+  useLatestFaceScan,
+} from "@/lib/model-a";
 import { useRecommendations, won } from "@/lib/products";
+
+const Bust3dViewer = dynamic(
+  () => import("@/components/consult/bust-3d-viewer").then((m) => m.Bust3dViewer),
+  { ssr: false },
+);
 
 const DEFAULT_NOTICE = "이 안내는 피부 상태 관찰과 일상 관리 참고용이며, 의학적 판단이나 개선 보장이 아니에요.";
 
 /**
- * R-01 관리 리포트 — Figma "솔루션"(420:2093, MY SKIN CARE PLAN):
- * TODAY'S SKIN → DO·DON'T → 추천(제품 데이터 전까지 성분) → 루틴(Model B)·관리 시작(U-02, 디자인 밖 추가).
+ * R-01 관리 리포트 — Figma "솔루션"(420:2093, MY SKIN CARE PLAN) + Model A v5.3.0 확장:
+ * TODAY'S SKIN → 3D 뷰어(bust_3d) → 재방문 요약(revisit_summary) → DO·DON'T(cause_solution_report)
+ * → 부위별 상태(skin3d_payload) → 성분 가이드(ingredient_profile) → 추천제품 → 루틴 → 필수 고지 문구
  */
 export function ConsultReport() {
   return (
@@ -46,11 +65,18 @@ function ReportContent() {
   const params = useParams<{ id: string }>();
   const id = Number(params.id);
   const consult = useConsultation(id);
+  const latestScan = useLatestFaceScan(!Number.isNaN(id));
 
   if (consult.isPending) return <p className="px-4 py-8 type-body text-muted-foreground">불러오는 중…</p>;
   if (consult.isError) return <p className="px-4 py-8 type-body text-destructive">{consult.error.message}</p>;
 
   const data = consult.data;
+  const cachedModelA = getModelAResultForConsult(id);
+  // 새로고침 후에도 GET /api/face-scans/latest 결과(새로 발급된 1시간 유효 presigned URL)가 해당 상담과 연결되어 있으면 자동 복원
+  const linkedScan =
+    latestScan.data?.consultationId === id ? latestScan.data : cachedModelA;
+  const modelA = normalizeModelAPayload(data, linkedScan);
+
   return (
     <main className="flex flex-1 flex-col gap-4 px-4 pt-6 pb-10">
       {data.followsId != null && (
@@ -59,14 +85,18 @@ function ReportContent() {
           <Link href={`/consult/${data.followsId}`} className="underline">지난 리포트 보기</Link>
         </p>
       )}
-      <TodaysSkin consult={data} />
-      {data.state === "REFERRED" || !data.report ? <Referral /> : <Report consult={data} report={data.report} />}
+      <TodaysSkin consult={data} summary={modelA.causeSolutionReport?.summary} />
+      {data.state === "REFERRED" || !data.report ? (
+        <Referral />
+      ) : (
+        <Report consult={data} report={data.report} modelA={modelA} />
+      )}
     </main>
   );
 }
 
 /** Figma "TODAY'S SKIN": 얼굴 · 고민 제목 · 증상·시작·활동 · 진단 아님 안내 */
-function TodaysSkin({ consult }: { consult: ConsultView }) {
+function TodaysSkin({ consult, summary }: { consult: ConsultView; summary?: string }) {
   const a = consult.answers;
   const date = consult.createdAt
     ? new Date(consult.createdAt).toLocaleDateString("ko-KR", { month: "long", day: "numeric" })
@@ -96,7 +126,7 @@ function TodaysSkin({ consult }: { consult: ConsultView }) {
           {activities.length > 0 && <p className="type-body text-muted-foreground">최근 {activities.join(" 및 ")}</p>}
         </div>
       </div>
-      {pair?.observation && <p className="type-body">{pair.observation}</p>}
+      {(summary ?? pair?.observation) && <p className="type-body">{summary ?? pair?.observation}</p>}
       <p className="text-center type-caption text-subtle-foreground">
         상담 내용을 요약한 참고 정보이며, 질환을 확정하는 진단 결과는 아닙니다.
       </p>
@@ -119,16 +149,47 @@ function Referral() {
   );
 }
 
-function Report({ consult, report }: { consult: ConsultView; report: ReportView }) {
-  const pairs = report.pairs ?? [];
-  const recommended = report.recommendedIngredients ?? [];
-  const caution = report.cautionIngredients ?? [];
+function Report({
+  consult,
+  report,
+  modelA,
+}: {
+  consult: ConsultView;
+  report: ReportView;
+  modelA: ModelAAnalysisResult;
+}) {
+  const pairs = report.pairs ?? modelA.causeSolutionReport?.pairs ?? [];
+  const recommended =
+    report.recommendedIngredients ?? modelA.ingredientProfile?.recommended ?? [];
+  const caution =
+    report.cautionIngredients ?? modelA.ingredientProfile?.caution ?? [];
   const dos = pairs.map((p) => p.solution).filter((t): t is string => !!t);
-  // 모델 A는 "피할 행동"을 따로 주지 않아, 주의가 필요한 성분을 피할 행동으로 보여 준다(R09: 단정하지 않는 표현).
   const donts = caution.map((g) => `${g.labelKo ?? g.key} 주의하기`);
   const causes = pairs.map((p) => p.cause).filter((t): t is string => !!t);
+
+  const referToClinician =
+    Boolean(report.referToClinician) || Boolean(modelA.causeSolutionReport?.referToClinician);
+  const referralNotice =
+    report.referralNotice ??
+    modelA.causeSolutionReport?.referralNotice ??
+    "일부 항목은 전문가 확인이 권장돼요. 가까운 의무대나 의료기관에 상담해 주세요.";
+
   return (
     <>
+      {/* 6.4 refer_to_clinician === true 시 눈에 띄는 상단 위치에 referral_notice 표기 */}
+      {referToClinician && (
+        <section role="alert" className="rounded-panel bg-brand px-5 py-4 type-body-strong">
+          {referralNotice}
+        </section>
+      )}
+
+      {/* 6.1 bust_3d가 없거나 status === "unavailable"인 경우 뷰어만 숨기고 나머지 리포트 정상 노출 */}
+      {modelA.bust3d && modelA.bust3d.status !== "unavailable" && (
+        <Bust3dViewer bust3d={modelA.bust3d} />
+      )}
+
+      <RevisitSummaryCard revisit={modelA.revisitSummary} />
+
       <section aria-label="관리 방법" className="flex flex-col gap-5 rounded-panel border border-border bg-secondary px-5 py-5">
         <ActionList kind="do" items={dos.length > 0 ? dos : ["근거가 충분한 안내를 찾지 못했어요. 증상이 계속되면 의무대나 의료기관에 상담해 주세요."]} />
         {donts.length > 0 && <ActionList kind="dont" items={donts} />}
@@ -136,11 +197,10 @@ function Report({ consult, report }: { consult: ConsultView; report: ReportView 
           <p className="type-caption text-muted-foreground">원인 참고: {causes.join(" ")}</p>
         )}
       </section>
-      {report.referToClinician && (
-        <p className="rounded-panel bg-brand px-5 py-4 type-body">
-          {report.referralNotice ?? "일부 항목은 전문가 확인이 권장돼요. 가까운 의무대나 의료기관에 상담해 주세요."}
-        </p>
-      )}
+
+      <Skin3dRegionsCard skin3d={modelA.skin3dPayload} />
+
+      <IngredientProfileDetailCard profile={modelA.ingredientProfile} />
 
       <RecommendedProducts consultationId={consult.id!} ingredients={recommended.map((g) => g.labelKo ?? g.key ?? "")} />
 
@@ -150,7 +210,14 @@ function Report({ consult, report }: { consult: ConsultView; report: ReportView 
       </section>
 
       {report.routine && <ApplyRoutine id={consult.id!} applied={report.appliedPlanId != null} />}
-      <p className="pt-2 type-caption text-subtle-foreground">{report.notice ?? DEFAULT_NOTICE}</p>
+
+      {/* 1.4 cause_solution_report.notice 및 skin3d_payload.simulation_notice 하단 필수 표기 */}
+      <ModelANoticesFooter
+        reportNotice={report.notice ?? modelA.causeSolutionReport?.notice}
+        simulationNotice={modelA.skin3dPayload?.simulationNotice}
+        defaultNotice={DEFAULT_NOTICE}
+      />
+
       <ReportAiContent
         label="이 리포트 신고"
         title="이 리포트를 신고할까요?"
