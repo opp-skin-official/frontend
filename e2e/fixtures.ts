@@ -107,8 +107,10 @@ export const productDetail: S["ProductDetail"] = {
   skinFits: ["OILY", "SENSITIVE"],
   features: ["약산성", "무향"],
   keyIngredients: [
-    { nameKo: "병풀추출물", inci: "Centella Asiatica Extract" },
-    { nameKo: "판테놀", inci: "Panthenol" },
+    { nameKo: "향료", inci: "Fragrance", fit: "CAUTION", reason: "붉어짐과 따가움을 일으킬 수 있음" },
+    { nameKo: "병풀추출물", inci: "Centella Asiatica Extract", fit: "GOOD", reason: "붉어짐 진정에 도움" },
+    { nameKo: "판테놀", inci: "Panthenol", fit: "GOOD", reason: "진정과 보습" },
+    { nameKo: "정제수", inci: "Water", fit: "NEUTRAL" },
   ],
   fullIngredients: "정제수, 코카미도프로필베타인, 병풀추출물, 판테놀",
 };
