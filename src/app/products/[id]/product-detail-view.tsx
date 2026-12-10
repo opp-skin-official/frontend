@@ -9,7 +9,7 @@ import { useMorph } from "@/lib/morph";
 import { SKIN_OPTIONS, useProductDetail, useToggleMyProduct, won, type ProductDetail } from "@/lib/products";
 import { ReviewsSection } from "./reviews-section";
 
-/** Figma "제품상세", "제품상세-성분". 주요 성분은 내 피부 유형 기준으로 잘 맞는/잘 안 맞는 성분을 나눠 보여 준다(최대 15개, 백엔드가 가림). */
+/** Figma "제품상세", "제품상세-성분". 주요 성분은 내 피부 유형 기준으로 잘 맞는/잘 안 맞는 성분을 나눠 보여 준다(백엔드가 구분마다 개수를 제한). */
 export function ProductDetailView() {
   return (
     <RequireLogin message="제품을 보려면 로그인이 필요해요.">
