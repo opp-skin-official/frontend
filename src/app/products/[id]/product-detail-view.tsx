@@ -6,10 +6,10 @@ import { Chip } from "@/components/app/chip";
 import { RequireLogin } from "@/components/app/require-login";
 import { Button } from "@/components/ui/button";
 import { useMorph } from "@/lib/morph";
-import { SKIN_OPTIONS, useProductDetail, useToggleMyProduct, won } from "@/lib/products";
+import { SKIN_OPTIONS, useProductDetail, useToggleMyProduct, won, type ProductDetail } from "@/lib/products";
 import { ReviewsSection } from "./reviews-section";
 
-/** Figma "제품상세", "제품상세-성분". MY SKIN MATCH는 성분 매칭 이후. */
+/** Figma "제품상세", "제품상세-성분". 주요 성분은 내 피부 유형 기준으로 잘 맞는/잘 안 맞는 성분을 나눠 보여 준다(백엔드가 구분마다 개수를 제한). */
 export function ProductDetailView() {
   return (
     <RequireLogin message="제품을 보려면 로그인이 필요해요.">
@@ -59,16 +59,7 @@ function Content() {
         </section>
       )}
 
-      {(data.keyIngredients ?? []).length > 0 && (
-        <section className="flex flex-col gap-2 px-4">
-          <h3 className="type-body-strong">주요 성분</h3>
-          <ul className="flex flex-wrap gap-2">
-            {data.keyIngredients!.map((i) => (
-              <li key={i.nameKo}><Chip variant="outline" title={i.inci}>{i.nameKo}</Chip></li>
-            ))}
-          </ul>
-        </section>
-      )}
+      <KeyIngredients ingredients={data.keyIngredients ?? []} />
 
       {(data.features ?? []).length > 0 && (
         <section className="flex flex-col gap-2 px-4">
@@ -122,5 +113,40 @@ function Content() {
       {toggle.isError && <p role="alert" className="px-4 type-caption text-destructive">{toggle.error.message}</p>}
       <ReviewsSection productId={data.id!} />
     </main>
+  );
+}
+
+const FIT_GROUPS: { fit: "GOOD" | "CAUTION" | "NEUTRAL"; label: string; chip: string }[] = [
+  { fit: "GOOD", label: "나와 잘 맞는 성분", chip: "border-brand-strong bg-brand" },
+  { fit: "CAUTION", label: "나와 잘 안 맞는 성분", chip: "border-destructive bg-white text-destructive" },
+  { fit: "NEUTRAL", label: "그 외 성분", chip: "" },
+];
+
+function KeyIngredients({ ingredients }: { ingredients: NonNullable<ProductDetail["keyIngredients"]> }) {
+  if (ingredients.length === 0) return null;
+  const hasFit = ingredients.some((i) => i.fit === "GOOD" || i.fit === "CAUTION");
+  return (
+    <section className="flex flex-col gap-3 px-4" data-testid="key-ingredients">
+      <h3 className="type-body-strong">주요 성분</h3>
+      {FIT_GROUPS.map(({ fit, label, chip }) => {
+        const items = ingredients.filter((i) => (i.fit ?? "NEUTRAL") === fit);
+        if (items.length === 0) return null;
+        return (
+          <div key={fit} className="flex flex-col gap-2" data-testid={`ingredients-${fit}`}>
+            {/* 피부 유형이 없어 구분이 전혀 없으면 소제목 없이 칩만 보여 준다 */}
+            {(hasFit || fit !== "NEUTRAL") && <h4 className="type-caption text-muted-foreground">{label}</h4>}
+            <ul className="flex flex-wrap gap-2">
+              {items.map((i) => (
+                <li key={`${i.nameKo}-${i.inci}`}>
+                  <Chip variant="outline" className={chip} title={[i.inci, i.reason].filter(Boolean).join(" · ")}>
+                    {i.nameKo}
+                  </Chip>
+                </li>
+              ))}
+            </ul>
+          </div>
+        );
+      })}
+    </section>
   );
 }
