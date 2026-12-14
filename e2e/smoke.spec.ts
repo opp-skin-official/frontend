@@ -123,7 +123,10 @@ test.describe("로그인 후", () => {
     await page.getByText(first.name!).first().click();
     await expect(page).toHaveURL(new RegExp(`/products/${first.id}$`));
     await expect(page.getByText(data.productDetail.name!).first()).toBeVisible();
-    await expect(page.getByText(data.productDetail.keyIngredients![0].nameKo!).first()).toBeVisible();
+    // 주요 성분은 나와 잘 맞는/잘 안 맞는 성분으로 나뉘어 보인다
+    await expect(page.getByTestId("ingredients-GOOD").getByText("병풀추출물")).toBeVisible();
+    await expect(page.getByTestId("ingredients-CAUTION").getByText("향료")).toBeVisible();
+    await expect(page.getByTestId("ingredients-NEUTRAL").getByText("정제수")).toBeVisible();
     await expect(page.getByText(data.reviews.items![0].content!).first()).toBeVisible();
   });
 

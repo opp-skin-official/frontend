@@ -923,6 +923,9 @@ export interface components {
         Ingredient: {
             nameKo?: string;
             inci?: string;
+            /** @enum {string} */
+            fit?: "GOOD" | "CAUTION" | "NEUTRAL";
+            reason?: string;
         };
         ProductDetail: {
             /** Format: int64 */
